@@ -1,0 +1,87 @@
+﻿====================================================================
+ CONCURRENT COUNTERS PERFORMANCE & SCALABILITY BENCHMARK
+ Hardware concurrency: 8 logical threads
+====================================================================
+
+[Exp 1] Contention Scalability (250,000 ops/thread, median of 7 trials)
+Counter             Threads  Median(ms)    Mean(ms)      StdDev(ms)    Throughput(Mops/s)
+------------------------------------------------------------------------------------
+Mutex_Lock          1        4.085         4.262         0.336         61.197
+Mutex_Lock          2        14.099        14.194        0.500         35.464
+Mutex_Lock          4        31.972        32.479        1.589         31.278
+Mutex_Lock          8        118.962       113.449       22.315        16.812
+Mutex_Lock          16       356.441       332.439       57.142        11.222
+Spinlock_TAS        1        4.321         4.390         0.251         57.858
+Spinlock_TAS        2        12.276        13.957        5.154         40.731
+Spinlock_TAS        4        99.063        100.599       14.722        10.095
+Spinlock_TAS        8        386.933       382.859       25.828        5.169
+Spinlock_TAS        16       1516.986      1537.648      49.670        2.637
+Spinlock_TTAS       1        1.969         2.003         0.084         126.981
+Spinlock_TTAS       2        16.703        16.296        7.105         29.934
+Spinlock_TTAS       4        44.413        44.639        3.978         22.516
+Spinlock_TTAS       8        151.066       152.739       7.140         13.239
+Spinlock_TTAS       16       600.880       623.055       66.169        6.657
+Spinlock_Ticket     1        1.520         1.600         0.189         164.441
+Spinlock_Ticket     2        46.934        46.197        18.908        10.653
+Spinlock_Ticket     4        111.606       112.084       6.854         8.960
+Spinlock_Ticket     8        356.029       357.668       84.740        5.618
+Spinlock_Ticket     16       SKIPPED (oversubscription lock-holder preemption)
+CAS_Strong          1        3.008         2.963         0.092         83.117
+CAS_Strong          2        24.935        23.904        5.979         20.052
+CAS_Strong          4        72.622        73.126        10.058        13.770
+CAS_Strong          8        154.247       148.581       16.396        12.966
+CAS_Strong          16       332.652       303.378       64.144        12.025
+CAS_Weak            1        3.136         3.260         0.624         79.714
+CAS_Weak            2        25.590        27.055        11.059        19.539
+CAS_Weak            4        65.954        66.211        7.643         15.162
+CAS_Weak            8        149.363       151.109       3.964         13.390
+CAS_Weak            16       319.632       302.232       23.805        12.514
+CAS_Backoff_Pause   1        3.124         3.111         0.173         80.033
+CAS_Backoff_Pause   2        8.566         9.119         2.331         58.369
+CAS_Backoff_Pause   4        21.803        22.503        3.185         45.865
+CAS_Backoff_Pause   8        37.957        38.016        2.767         52.691
+CAS_Backoff_Pause   16       78.622        79.714        4.308         50.876
+FAA_SeqCst          1        1.921         1.887         0.138         130.141
+FAA_SeqCst          2        11.988        11.688        3.273         41.709
+FAA_SeqCst          4        21.563        22.483        5.082         46.376
+FAA_SeqCst          8        32.675        32.774        0.840         61.209
+FAA_SeqCst          16       66.958        67.004        0.460         59.739
+FAA_Relaxed         1        1.916         1.996         0.339         130.453
+FAA_Relaxed         2        8.103         8.810         2.156         61.704
+FAA_Relaxed         4        18.818        19.264        3.946         53.140
+FAA_Relaxed         8        32.085        31.894        0.505         62.335
+FAA_Relaxed         16       62.603        62.344        0.627         63.895
+Sharded_Padded      1        1.386         1.401         0.039         180.401
+Sharded_Padded      2        2.689         2.525         0.617         185.957
+Sharded_Padded      4        2.967         3.221         0.732         337.064
+Sharded_Padded      8        5.091         4.793         0.925         392.812
+Sharded_Padded      16       6.570         6.437         0.291         608.809
+
+[Exp 2] Strong Scaling (2,000,000 total ops, median of 7 trials)
+  -> Saved to results/benchmark_strong_scaling.csv
+
+[Exp 3a] CAS Backoff (cpu_relax) Sensitivity (8 threads, 500k ops/thread)
+  CAS_Weak               median = 332.488 ms, throughput = 12.031 Mops/s
+  CAS_Pause_1_64         median = 219.078 ms, throughput = 18.258 Mops/s
+  CAS_Pause_4_256        median = 101.413 ms, throughput = 39.443 Mops/s
+  CAS_Pause_4_1024       median = 83.322 ms, throughput = 48.007 Mops/s
+  CAS_Pause_16_4096      median = 62.354 ms, throughput = 64.150 Mops/s
+  CAS_Pause_32_8192      median = 51.536 ms, throughput = 77.616 Mops/s
+  CAS_Pause_64_16384     median = 56.754 ms, throughput = 70.480 Mops/s
+  CAS_Pause_128_32768    median = 57.991 ms, throughput = 68.976 Mops/s
+
+[Exp 3b] CAS Backoff (sleep_for) Comparison (1000 ops/thread, 3 trials)
+  CAS_Weak             T=1 median = 0.060 ms
+  CAS_Weak             T=2 median = 0.139 ms
+  CAS_Weak             T=4 median = 0.278 ms
+  CAS_Weak             T=8 median = 0.743 ms
+  CAS_Backoff_Pause    T=1 median = 0.047 ms
+  CAS_Backoff_Pause    T=2 median = 0.115 ms
+  CAS_Backoff_Pause    T=4 median = 0.117 ms
+  CAS_Backoff_Pause    T=8 median = 0.320 ms
+  CAS_Backoff_Sleep    T=1 median = 0.054 ms
+  CAS_Backoff_Sleep    T=2 median = 0.196 ms
+  CAS_Backoff_Sleep    T=4 median = 0.333 ms
+  CAS_Backoff_Sleep    T=8 median = 0.879 ms
+
+All benchmarks completed successfully!

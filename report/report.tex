@@ -1,0 +1,252 @@
+% Biên dịch bằng pdfLaTeX (chạy 2 lần để cập nhật đủ Mục lục, Danh sách hình/bảng và \Cref):
+%   cd report
+%   pdflatex -interaction=nonstopmode report.tex
+%   pdflatex -interaction=nonstopmode report.tex
+\documentclass[oneside,final]{hcmut-report-vi}
+\usepackage{codespace}
+
+% Encodings & Symbols
+\usepackage{gensymb,textcomp}
+
+% Better tables
+\usepackage{array,longtable,multicol,multirow,siunitx,tabularx}
+
+% Better enum
+\usepackage{enumitem}
+
+% Graphics
+\usepackage{caption,float}
+\usepackage[export]{adjustbox}
+
+% References
+\usepackage[nameinlink]{cleveref}
+\crefname{table}{Bảng}{Bảng}
+\Crefname{table}{Bảng}{Bảng}
+\crefname{figure}{Hình}{Hình}
+\Crefname{figure}{Hình}{Hình}
+
+% ===================================================
+% THÔNG TIN TRANG BÌA (COVER CONFIGURATION)
+% ===================================================
+\coursename{Hệ điều hành -- Học phần mở rộng}
+\reporttype{Báo cáo}
+\title{Bộ đếm đồng thời: Hiện thực, Kiểm chứng tính đúng đắn và Đánh giá khả năng mở rộng trên C++}
+\advisor{TS. Diệp Thanh Đăng}
+\stuname{Phạm Duy Mạnh -- 2414109}
+
+% ===================================================
+% NỘI DUNG CHÍNH
+% ===================================================
+\begin{document}
+
+\coverpage
+
+% Tạo mục lục và các danh sách
+\pagenumbering{roman}
+\tableofcontents
+\listoffigures
+% Gom Danh sách bảng chung trang với Danh sách hình vẽ
+\begingroup
+\let\clearpage\relax
+\vspace{1.2em}
+\listoftables
+\endgroup
+\clearpage
+
+\pagenumbering{arabic}
+\pagestyle{fancy}
+
+% ===================================================
+\section{Giới thiệu và Mục tiêu bài toán}
+% ===================================================
+Trong các hệ thống đa luồng dùng bộ nhớ chia sẻ (\textit{shared-memory}), bộ đếm đồng thời (\textit{concurrent counter}) là thành phần cơ bản phục vụ đếm tham chiếu, cấp phát định danh duy nhất (\textit{unique ID}), thu thập thống kê hiệu năng và xây dựng cơ chế đồng bộ hóa. Dù ngữ nghĩa tuần tự của bộ đếm rất đơn giản, việc hiện thực một bộ đếm vừa an toàn luồng (\textit{thread-safety}), giữ được tính tuyến tính hóa (\textit{linearizability}), vừa đạt thông lượng cao khi nhiều luồng cùng cập nhật lại gặp nhiều trở ngại. Nguyên nhân chính đến từ lưu lượng duy trì nhất quán bộ nhớ đệm (\textit{cache-coherence traffic}), sự tuần tự hóa các lệnh đọc--sửa--ghi nguyên tử (\textit{atomic RMW}) và tương tác với bộ lập lịch của hệ điều hành.
+
+Báo cáo này hướng tới 3 mục tiêu chính:
+\begin{enumerate}
+    \item Hiện thực bằng \textbf{C++17} các phiên bản bộ đếm đồng thời dựa trên những cơ chế đồng bộ hóa cơ bản: khóa mutex, spinlock (TAS, TTAS, Ticket), Compare-And-Swap (CAS mạnh/yếu, kèm \textit{exponential backoff}), Fetch-And-Add (FAA với \texttt{seq\_cst} và \texttt{relaxed}), cùng mô hình phân mảnh (\textit{sharded counter}).
+    \item Xây dựng bộ kiểm thử gồm 5 bài kiểm tra nhằm kiểm chứng tính đúng đắn và tính tuyến tính hóa của từng phiên bản.
+    \item Đo đạc thực nghiệm hiệu năng và khả năng mở rộng (\textit{weak scaling}, \textit{strong scaling}, tinh chỉnh tham số \textit{exponential backoff}) trên máy tính đa nhân thực tế, sử dụng thời gian thực thi và thông lượng làm hai chỉ số đánh giá chính.
+\end{enumerate}
+
+% ===================================================
+\section{Thiết kế và Hiện thực các Bộ đếm Đồng thời}
+% ===================================================
+Báo cáo hiện thực 12 phiên bản bộ đếm trong tệp \texttt{src/counters.hpp} theo chuẩn C++17\,\cite{cpp17}. Thay vì dùng lớp cơ sở ảo (\texttt{virtual}) dễ phát sinh chi phí tra bảng vtable và cản trở tối ưu nội tuyến (\textit{inlining}) ở mức nano-giây, các lớp bộ đếm dùng chung một bộ phương thức chuẩn (\texttt{fetch\_add}, \texttt{fetch\_inc}, \texttt{fetch\_dec}, \texttt{get}, \texttt{reset}) cùng hằng số biên dịch \texttt{thread\_safe}, \texttt{linearizable} để kiểm thử và đo đạc qua cơ chế khuôn mẫu (\textit{C++ template}, đa hình tĩnh). Các biến dùng chung được căn chỉnh theo ranh giới dòng bộ nhớ đệm (\textit{cache line}) 64 byte bằng \texttt{alignas(64)} nhằm hạn chế hiện tượng chia sẻ giả (\textit{false sharing}), đồng thời tách riêng hai biến \texttt{count\_} và \texttt{generation\_} trong \texttt{SpinBarrier}.
+
+\subsection{Nhóm đối chứng không đồng bộ}
+\begin{itemize}
+    \item \textbf{\texttt{Unsafe\_NoSync} (\texttt{UnsafeCounter})}: Tăng và giảm trực tiếp trên biến \texttt{int64\_t} thông thường mà không có đồng bộ hóa. Phiên bản này đóng vai trò đối chứng âm để quan sát hiện tượng tranh chấp dữ liệu (\textit{data race}) và mất cập nhật (\textit{lost updates}).
+\end{itemize}
+
+\subsection{Nhóm sử dụng Khóa (Lock-based)}
+\begin{itemize}
+    \item \textbf{\texttt{Mutex\_Lock} (\texttt{MutexCounter})}: Bảo vệ \textit{critical section} bằng \texttt{std::mutex} thông qua \texttt{std::lock\_guard}. Khi xảy ra tranh chấp, hệ điều hành đưa luồng chờ sang trạng thái ngủ (\textit{blocking}). Cách này tránh lãng phí chu kỳ CPU khi số luồng vượt quá số luồng phần cứng (\textit{oversubscription}), nhưng làm phát sinh chi phí chuyển ngữ cảnh (\textit{context switch}).
+    \item \textbf{\texttt{Spinlock\_TAS} (\texttt{TASSpinlockCounter})}: Dùng \texttt{std::atomic\_flag::test\_and\_set(memory\_order\_acquire)} để khóa và \texttt{clear(memory\_order\_release)} để mở khóa, kèm lệnh \texttt{\_mm\_pause()} (\texttt{cpu\_relax()}) trong vòng lặp chờ. Do mỗi lần lặp đều phát sinh một lệnh RMW, cơ chế này phát sinh lưu lượng đồng bộ ghi (\textit{invalidation traffic}) liên tục giữa các bộ nhớ đệm.
+    \item \textbf{\texttt{Spinlock\_TTAS} (\texttt{TTASSpinlockCounter})}: Cải tiến từ TAS theo kỹ thuật \textit{Test-and-Test-and-Set}~\cite{herlihy} trên \texttt{std::atomic<bool>}. Các luồng chờ chỉ đọc biến cờ với \texttt{memory\_order\_relaxed} (giữ dòng cache ở trạng thái \textit{Shared}) và chỉ gọi \texttt{exchange(true)} khi quan sát thấy khóa đã được nhả.
+    \item \textbf{\texttt{Spinlock\_Ticket} (\texttt{TicketLockCounter})}: Spinlock công bằng theo thứ tự đến trước -- phục vụ trước (FIFO), dùng hai biến nguyên tử đặt trên hai dòng cache riêng biệt là \texttt{next\_ticket\_} và \texttt{now\_serving\_}. Cơ chế này giữ thứ tự cấp khóa công bằng giữa các luồng, nhưng rất dễ bị nghẽn khi hệ điều hành tạm dừng luồng đang giữ lượt (\textit{lock-holder preemption} -- LHP).
+\end{itemize}
+
+\subsection{Nhóm Lock-free sử dụng Compare-And-Swap (CAS)}
+\begin{itemize}
+    \item \textbf{\texttt{CAS\_Strong} (\texttt{CASStrongCounter})} và \textbf{\texttt{CAS\_Weak} (\texttt{CASWeakCounter})}: Đọc giá trị hiện tại bằng \texttt{load(relaxed)}, sau đó lặp \texttt{compare\_exchange\_strong} hoặc \texttt{compare\_exchange\_weak} (với \texttt{acq\_rel} khi thành công và \texttt{relaxed} khi thất bại) cho đến khi cập nhật thành công.
+    \item \textbf{\texttt{CAS\_Backoff\_Pause} (\texttt{CASBackoffPauseCounter})}: Khi CAS thất bại, luồng chờ chạy \texttt{delay} lần lệnh \texttt{cpu\_relax()} (\texttt{\_mm\_pause()}) và nhân đôi \texttt{delay} tới ngưỡng \texttt{MAX\_DELAY} trước khi thử lại, nhằm giảm tranh chấp trên bus bộ nhớ đệm.
+    \item \textbf{\texttt{CAS\_Backoff\_Sleep} (\texttt{CASBackoffSleepCounter})}: Sử dụng cơ chế ngủ theo hàm mũ bằng \texttt{std::this\_thread::sleep\_for(std::chrono::nanoseconds(delay))} nhằm khảo sát tác động của bộ định thời hệ điều hành ở mức nano-giây.
+\end{itemize}
+
+\subsection{Nhóm Hardware Fetch-And-Add (FAA)}
+\begin{itemize}
+    \item \textbf{\texttt{FAA\_SeqCst} (\texttt{FAASeqCstCounter})} và \textbf{\texttt{FAA\_Relaxed} (\texttt{FAARelaxedCounter})}: Gọi trực tiếp \texttt{std::atomic<int64\_t>::fetch\_add}. Trên kiến trúc x86-64, trình biên dịch chuyển thao tác này thành một lệnh phần cứng duy nhất \texttt{LOCK XADD}, không cần vòng lặp thử lại.
+\end{itemize}
+
+\subsection{Nhóm Mở rộng bằng Phân mảnh (Sharded Counter)}
+\begin{itemize}
+    \item \textbf{\texttt{Sharded\_Padded} (\texttt{ShardedCounter})}: Chia bộ đếm thành 64 khe nguyên tử độc lập, mỗi khe căn chỉnh \texttt{alignas(64)} và ánh xạ theo \texttt{tid \% 64}. Mỗi luồng chỉ cập nhật trên khe riêng nên tránh được tranh chấp ghi giữa các luồng (khi không trùng phần dư \texttt{tid \% 64}). Đánh đổi lại, thao tác \texttt{get()} phải cộng tổng cả 64 khe và \texttt{fetch\_inc()} không trả về số thứ tự tuyến tính hóa toàn cục.
+\end{itemize}
+
+% ===================================================
+\section{Phương pháp Kiểm chứng Tính đúng đắn}
+% ===================================================
+Bộ kiểm thử trong \texttt{src/correctness\_test.cpp} dùng \texttt{SpinBarrier} để đồng bộ thời điểm xuất phát của các luồng, gồm 5 bài kiểm tra:
+\begin{enumerate}
+    \item \textbf{T1 -- Kiểm tra đơn luồng (Single-Thread)}: Xác minh giá trị khởi tạo, \texttt{fetch\_inc}, \texttt{fetch\_dec}, \texttt{fetch\_add} (dương/âm) và \texttt{reset}.
+    \item \textbf{T2 -- Tính chính xác dưới tranh chấp (Exactness)}: Chạy 8 luồng $\times$ 100,000 phép tăng (200 phép/luồng cho \texttt{CAS\_Backoff\_Sleep}), kiểm tra giá trị cuối có bằng đúng $N \times \text{ops}$ hay không.
+    \item \textbf{T3 -- Thao tác hỗn hợp (Mixed Ops)}: Ghép 4 cặp luồng tăng/giảm bất đối xứng (mỗi luồng tăng thực hiện 50,000 phép, mỗi luồng giảm thực hiện 25,000 phép; riêng \texttt{CAS\_Backoff\_Sleep} dùng 80 và 40 phép) cùng 1 luồng đọc song song liên tục để kiểm tra giá trị không vượt biên và tổng cuối cùng bằng đúng $4 \times (\text{inc} - \text{dec})$ ($100{,}000$, hoặc $160$ với \texttt{CAS\_Backoff\_Sleep}).
+    \item \textbf{T4 -- Tính duy nhất tuyến tính hóa (Linearizable Ticket Uniqueness)}: 8 luồng ghi lại toàn bộ giá trị trả về của \texttt{fetch\_inc} (25,000 phép/luồng; 80 phép/luồng cho \texttt{CAS\_Backoff\_Sleep}). Bài kiểm tra xác minh: (i) dãy giá trị trả về trong từng luồng tăng ngặt, và (ii) tập hợp toàn bộ giá trị tạo thành hoán vị đầy đủ của $[0, 200{,}000)$ (hoặc $[0, 640)$ với \texttt{CAS\_Backoff\_Sleep}), không trùng lặp và không thiếu sót. Bài kiểm tra này chạy trên cả \texttt{Unsafe\_NoSync} để đối chứng và đánh dấu N/A cho \texttt{Sharded\_Padded}.
+    \item \textbf{T5 -- Kiểm tra quá tải (Oversubscription Stress)}: Chạy lặp 5 vòng với 16 luồng $\times$ 20,000 phép/luồng (gấp 2 lần số luồng phần cứng) nhằm buộc hệ điều hành tăng tần suất chuyển ngữ cảnh; riêng \texttt{Spinlock\_Ticket} chạy 2 vòng $\times$ 1,000 phép/luồng để tránh treo kéo dài do LHP, và \texttt{CAS\_Backoff\_Sleep} chạy 2 vòng $\times$ 40 phép/luồng do độ trễ bộ định thời hệ điều hành.
+\end{enumerate}
+
+\begin{table}[H]
+\centering
+\caption{Kết quả bộ kiểm chứng tính đúng đắn trên 8 luồng logic}
+\label{tab:correctness}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccl@{}}
+\toprule
+\textbf{Phiên bản} & \textbf{T1:Single} & \textbf{T2:Exact} & \textbf{T3:Mixed} & \textbf{T4:Lineariz} & \textbf{T5:Stress} & \textbf{T2 (Thu được / Kỳ vọng)} \\
+\midrule
+\texttt{Unsafe\_NoSync}     & PASS & FAIL & FAIL & FAIL       & FAIL & 500,000 / 800,000 \\
+\texttt{Mutex\_Lock}        & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{Spinlock\_TAS}      & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{Spinlock\_TTAS}     & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{Spinlock\_Ticket}   & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{CAS\_Strong}        & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{CAS\_Weak}          & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{CAS\_Backoff\_Pause}& PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{CAS\_Backoff\_Sleep}& PASS & PASS & PASS & PASS       & PASS & 1,600 / 1,600 \\
+\texttt{FAA\_SeqCst}        & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{FAA\_Relaxed}       & PASS & PASS & PASS & PASS       & PASS & 800,000 / 800,000 \\
+\texttt{Sharded\_Padded}    & PASS & PASS & PASS & N/A(Shard) & PASS & 800,000 / 800,000 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+Kết quả ở \Cref{tab:correctness} cho thấy \texttt{Unsafe\_NoSync} mất 37.5\% số lần cập nhật trong bài kiểm tra T2 (chỉ đạt 500,000 trên tổng số 800,000 phép tăng kỳ vọng) và không đạt toàn bộ các bài kiểm tra đa luồng (T2--T5). Trong khi đó, 11 phiên bản có đồng bộ hóa đều đạt kết quả đúng ở các bài kiểm tra áp dụng được (riêng \texttt{Sharded\_Padded} không áp dụng T4 do không cung cấp thứ tự tuyến tính hóa toàn cục).
+
+% ===================================================
+\section{Nghiên cứu Hiệu năng và Khả năng Mở rộng}
+% ===================================================
+\subsection{Môi trường thực nghiệm}
+Chương trình đo hiệu năng (\texttt{src/benchmark.cpp}) được biên dịch bằng \texttt{g++ 13.2.0 -O3 -std=c++17 -pthread} trên máy tính dùng bộ xử lý \textbf{11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40\,GHz} (4 nhân vật lý, 8 luồng logic), hệ điều hành Windows 11. Chương trình sử dụng \texttt{std::chrono::steady\_clock} và lấy trung vị (\textit{median}) của thời gian thực thi (ms) và thông lượng (\text{Mops/s}): Thử nghiệm 1 và 3a chạy 2 lần khởi động (\textit{warmup}) và 7 lần đo; Thử nghiệm 2 chạy vòng làm nóng CPU $\sim$100\,ms trước khi đo cùng 4 lần khởi động và 9 lần đo nhằm giảm nhiễu DVFS/Turbo Boost; Thử nghiệm 3b chạy 1 lần khởi động và 3 lần đo.
+
+\subsection{Kết quả Weak Scaling}
+Ở Thử nghiệm 1, mỗi luồng thực hiện cố định 250,000 phép \texttt{fetch\_inc} với số luồng $T \in \{1, 2, 4, 8, 16\}$. Số liệu đo được trình bày trong \Cref{tab:scale}, \Cref{fig:time} và \Cref{fig:tput}. Khi tăng $T$ từ 1 lên 16, thời gian thực thi của các bộ đếm dùng chung một biến nguyên tử đều tăng lên. Ở $T=8$, \texttt{FAA\_SeqCst} đạt $32.675\text{ ms}$ ($61.21\text{ Mops/s}$) và \texttt{FAA\_Relaxed} đạt $32.085\text{ ms}$ ($62.33\text{ Mops/s}$), thấp hơn nhóm CAS và spinlock; ở $T=16$, \texttt{Mutex\_Lock} đạt $356.441\text{ ms}$ ($11.22\text{ Mops/s}$), thấp hơn \texttt{Spinlock\_TTAS} ($600.880\text{ ms}$) và \texttt{Spinlock\_TAS} ($1{,}516.986\text{ ms}$). Riêng \texttt{Sharded\_Padded} tăng thông lượng từ $180.40\text{ Mops/s}$ ở $T=1$ lên $392.81\text{ Mops/s}$ ở $T=8$ và đạt $608.81\text{ Mops/s}$ ở $T=16$.
+
+\begin{table}[H]
+\centering
+\caption{Thời gian trung vị (ms) và Thông lượng (Mops/s) với 250,000 phép/luồng (trung vị 7 lần đo)}
+\label{tab:scale}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{\textbf{T = 1}} & \multicolumn{2}{c}{\textbf{T = 2}} & \multicolumn{2}{c}{\textbf{T = 4}} & \multicolumn{2}{c}{\textbf{T = 8}} & \multicolumn{2}{c}{\textbf{T = 16}} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}\cmidrule(lr){10-11}
+\textbf{Bộ đếm} & \textbf{ms} & \textbf{Mops/s} & \textbf{ms} & \textbf{Mops/s} & \textbf{ms} & \textbf{Mops/s} & \textbf{ms} & \textbf{Mops/s} & \textbf{ms} & \textbf{Mops/s} \\
+\midrule
+\texttt{Mutex\_Lock}         & 4.085 & 61.20  & 14.099 & 35.46  & 31.972  & 31.28  & 118.962 & 16.81  & 356.441   & 11.22 \\
+\texttt{Spinlock\_TAS}       & 4.321 & 57.86  & 12.276 & 40.73  & 99.063  & 10.09  & 386.933 & 5.17   & 1,516.986 & 2.64  \\
+\texttt{Spinlock\_TTAS}      & 1.969 & 126.98 & 16.703 & 29.93  & 44.413  & 22.52  & 151.066 & 13.24  & 600.880   & 6.66  \\
+\texttt{Spinlock\_Ticket}    & 1.520 & 164.44 & 46.935 & 10.65  & 111.606 & 8.96   & 356.030 & 5.62   & \multicolumn{2}{c}{\textit{Bỏ qua (LHP)}} \\
+\texttt{CAS\_Strong}         & 3.008 & 83.12  & 24.935 & 20.05  & 72.622  & 13.77  & 154.247 & 12.97  & 332.652   & 12.02 \\
+\texttt{CAS\_Weak}           & 3.136 & 79.71  & 25.590 & 19.54  & 65.954  & 15.16  & 149.363 & 13.39  & 319.632   & 12.51 \\
+\texttt{CAS\_Backoff\_Pause} & 3.124 & 80.03  & 8.566  & 58.37  & 21.803  & 45.87  & 37.957  & 52.69  & 78.622    & 50.88 \\
+\texttt{FAA\_SeqCst}         & 1.921 & 130.14 & 11.988 & 41.71  & 21.563  & 46.38  & 32.675  & 61.21  & 66.958    & 59.74 \\
+\texttt{FAA\_Relaxed}        & 1.916 & 130.45 & 8.103  & 61.70  & 18.818  & 53.14  & 32.085  & 62.33  & 62.603    & 63.89 \\
+\texttt{Sharded\_Padded}     & 1.386 & 180.40 & 2.689  & 185.96 & 2.967   & 337.06 & 5.091   & 392.81 & 6.570     & 608.81 \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../figures/fig1_scalability_time.png}
+    \caption{Thời gian thực thi trung vị theo số luồng (thang tuyến tính và thang log) với 250,000 phép/luồng.}
+    \label{fig:time}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.78\textwidth]{../figures/fig2_throughput.png}
+    \caption{Thông lượng tổng hợp (Mops/s) theo số luồng của các bộ đếm (250,000 phép/luồng).}
+    \label{fig:tput}
+\end{figure}
+
+\subsection{Kết quả Strong Scaling}
+Ở Thử nghiệm 2, tổng khối lượng công việc được giữ cố định ở mức 2,000,000 phép tăng, chia đều cho $T$ luồng (\Cref{fig:strong}). Kết quả đo cho thấy chỉ \texttt{Sharded\_Padded} duy trì hệ số tăng tốc dương và ổn định qua mọi mức luồng: thời gian thực thi giảm từ $14.96\text{ ms}$ ($133.66\text{ Mops/s}$, $T=1$) xuống $7.84\text{ ms}$ ($255.14\text{ Mops/s}$, $1.91\times$, $T=2$) và $5.61\text{ ms}$ ($356.54\text{ Mops/s}$, $2.67\times$, $T=4$). Khi tăng lên 8 luồng, phiên bản này đạt đỉnh $3.59\text{ ms}$ ($557.49\text{ Mops/s}$, $4.17\times$) và giữ ở $3.71\text{ ms}$ ($538.53\text{ Mops/s}$, $4.03\times$) tại $T=16$. Ngược lại, các bộ đếm dùng chung một biến nguyên tử không mở rộng được khi tranh chấp tăng (tại $T=8$ và $T=16$, thời gian thực thi đều cao hơn mức $T=1$; riêng \texttt{FAA\_Relaxed} có dao động nhẹ do DVFS/Turbo Boost ở $T=2$ với $17.59\text{ ms}$ so với $20.00\text{ ms}$ tại $T=1$, tương ứng $1.14\times$, trước khi tăng lên $37.72\text{ ms}$ ở $T=4$ và $\sim$32.7\,ms ở $T \in \{8, 16\}$).
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../figures/fig3_strong_scaling.png}
+    \caption{Strong scaling (tổng 2,000,000 phép): thời gian thực thi và hệ số tăng tốc so với 1 luồng.}
+    \label{fig:strong}
+\end{figure}
+
+\subsection{Kết quả tinh chỉnh Exponential Backoff}
+Thử nghiệm 3a khảo sát ảnh hưởng của tham số backoff trên 8 luồng (500,000 phép/luồng, trung vị 7 lần đo) và Thử nghiệm 3b so sánh \texttt{cpu\_relax()} với \texttt{sleep\_for(nanoseconds)} ở mức 1,000 phép/luồng (\Cref{fig:backoff}):
+\begin{itemize}
+    \item \textbf{Thử nghiệm 3a -- Độ nhạy tham số và điểm uốn}: Khi không có backoff, \texttt{CAS\_Weak} mất $332.49\text{ ms}$ ($12.03\text{ Mops/s}$). Khi bổ sung \textit{exponential backoff} bằng \texttt{cpu\_relax()}, thời gian giảm dần từ \texttt{(1, 64)} ($219.08\text{ ms}$) qua \texttt{(4, 256)} ($101.41\text{ ms}$), \texttt{(4, 1024)} ($83.32\text{ ms}$), \texttt{(16, 4096)} ($62.35\text{ ms}$) và đạt tối ưu tại \texttt{(32, 8192)} với \textbf{$51.54\text{ ms}$ ($77.62\text{ Mops/s}$)} --- nhanh hơn \textbf{$6.45\times$} so với \texttt{CAS\_Weak}. Khi tăng ngưỡng chờ lên \texttt{(64, 16384)} ($56.75\text{ ms}$, $70.48\text{ Mops/s}$) và \texttt{(128, 32768)} ($57.99\text{ ms}$, $68.98\text{ Mops/s}$), hiệu năng suy giảm trở lại do các luồng trì hoãn (chờ bận) quá lâu ngay cả khi biến đếm đã sẵn sàng.
+    \item \textbf{Thử nghiệm 3b -- So sánh với \texttt{sleep\_for(nanoseconds)}}: Ở mức 1,000 phép/luồng trên 8 luồng, \texttt{CAS\_Backoff\_Pause} hoàn thành trong $0.320\text{ ms}$ ($25.02\text{ Mops/s}$), nhanh hơn $2.32\times$ so với \texttt{CAS\_Weak} ($0.743\text{ ms}$) và nhanh hơn $2.75\times$ so với \texttt{CAS\_Backoff\_Sleep} ($0.879\text{ ms}$, $9.10\text{ Mops/s}$).
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{../figures/fig4_backoff_comparison.png}
+    \caption{Trái: Tinh chỉnh tham số \texttt{cpu\_relax} backoff ở 8 luồng (500k phép/luồng, thanh sai số $\pm 1$ độ lệch chuẩn). Phải: So sánh \texttt{cpu\_relax} và \texttt{sleep\_for(ns)} ở 1,000 phép/luồng.}
+    \label{fig:backoff}
+\end{figure}
+
+\subsection{Nhận xét và Giới hạn thử nghiệm}
+Các số liệu đo ở trên có thể được giải thích dựa trên đặc tính phần cứng x86-64 và bộ lập lịch hệ điều hành như sau:
+\begin{enumerate}
+    \item \textbf{FAA và CAS}: Ở 8 luồng, \texttt{FAA\_SeqCst} ($32.675\text{ ms}$) nhanh hơn \texttt{CAS\_Strong} ($154.247\text{ ms}$) khoảng $4.7\times$. Nguyên nhân là lệnh \texttt{LOCK XADD} thực hiện phép cộng nguyên tử trong một giao dịch bộ nhớ mà không cần vòng lặp thử lại khi tranh chấp~\cite{intelsdm}. Trên x86-64, \texttt{FAA\_SeqCst} ($32.675\text{ ms}$) và \texttt{FAA\_Relaxed} ($32.085\text{ ms}$) có hiệu năng tương đương nhau về mặt bản chất phần cứng vì tiền tố \texttt{LOCK} mặc định đóng vai trò hàng rào bộ nhớ đầy đủ~\cite{intelsdm}. Điều này cũng giải thích vì sao ở Thử nghiệm 2, các bộ đếm đơn biến nhìn chung không mở rộng được khi tăng $T$: mọi phép cập nhật đều phải tuần tự hóa trên cùng một dòng cache ở trạng thái \textit{Modified (M)}.
+    \item \textbf{Spinlock TTAS, TAS và Ticket}: Ở 8 luồng, \texttt{Spinlock\_TTAS} ($151.066\text{ ms}$) nhanh hơn khoảng $2.56\times$ so với \texttt{Spinlock\_TAS} ($386.933\text{ ms}$) vì các luồng chờ chỉ đọc trên bản sao cache cục bộ thay vì phát sinh lệnh RMW liên tục. Ngược lại, \texttt{Spinlock\_Ticket} chậm hơn rõ rệt ($356.030\text{ ms}$ ở 8 luồng) và phải bỏ qua ở 16 luồng vì hiện tượng LHP: khi hệ điều hành tạm dừng luồng đang giữ lượt, toàn bộ các luồng đến sau bị chặn theo thứ tự FIFO.
+    \item \textbf{Mutex khi quá tải luồng và \texttt{sleep\_for}}: Ở 16 luồng (gấp đôi số luồng phần cứng), \texttt{Mutex\_Lock} ($356.441\text{ ms}$) nhanh hơn đáng kể so với \texttt{Spinlock\_TTAS} ($600.880\text{ ms}$) và \texttt{Spinlock\_TAS} ($1{,}516.986\text{ ms}$) nhờ cơ chế đưa luồng chờ vào trạng thái ngủ của nhân hệ điều hành. Tuy nhiên, khi dùng \texttt{sleep\_for(nanoseconds)} trong backoff, độ phân giải bộ định thời trên Windows ($\sim$0.5--15\,ms) khiến các lần gọi ngủ vượt ngưỡng nhường CPU lâu hơn nhiều so với vòng lặp \texttt{\_mm\_pause()}, làm độ trễ tăng cao ngay cả ở tải nhỏ (1,000 phép/luồng).
+    \item \textbf{Đánh đổi và hiện tượng tăng thông lượng của Sharded Counter}: \texttt{Sharded\_Padded} đạt $392.81\text{ Mops/s}$ ($5.091\text{ ms}$) ở 8 luồng và $608.81\text{ Mops/s}$ ($6.570\text{ ms}$) ở 16 luồng, cao hơn lần lượt khoảng $6.4\times$ và $10.2\times$ so với \texttt{FAA\_SeqCst}. Đáng chú ý, dù hệ thống chỉ có 8 luồng phần cứng, thông lượng của \texttt{Sharded\_Padded} vẫn tăng mạnh từ $T=8$ lên $T=16$. Nguyên nhân là trong mô hình Weak Scaling, tổng khối lượng công việc tăng gấp đôi (từ $2{,}000{,}000$ lên $4{,}000{,}000$ phép), trong khi vòng lặp tăng biến cục bộ trên các khe 64-byte không tranh chấp chỉ mất vài mili-giây. Ở thang đo nhỏ này, chi phí cố định của mỗi lần đo (đồng bộ rào chắn \texttt{SpinBarrier}, đánh thức và lập lịch luồng của hệ điều hành, làm nóng bộ nhớ đệm) chiếm tỷ trọng đáng kể trong $5.091\text{ ms}$ tại $T=8$. Khi nâng lên $T=16$, khối lượng công việc hữu ích tăng gấp đôi nhưng phần chi phí cố định này hầu như không tăng tương ứng (tổng thời gian chỉ tăng thêm $1.479\text{ ms}$ lên $6.570\text{ ms}$), giúp phân bổ đều chi phí cố định trên lượng công việc lớn gấp đôi (\textit{amortization}) và đẩy thông lượng tổng hợp lên cao hơn. Tuy vậy, cách tiếp cận phân mảnh chỉ phù hợp với các bài toán thống kê ghi nhiều, đọc ít và không đòi hỏi thứ tự tuyến tính hóa toàn cục.
+    \item \textbf{Giới hạn thử nghiệm}: Thử nghiệm chỉ tiến hành trên một máy tính x86-64 (4 nhân / 8 luồng) chạy Windows, nên kết quả có thể khác trên kiến trúc có mô hình bộ nhớ yếu hơn (như ARM64) hoặc hệ thống nhiều socket (NUMA). Ngoài ra, dù đã lấy trung vị qua nhiều lần đo (7 lần cho Thử nghiệm 1, 3a; 9 lần kèm vòng làm nóng CPU cho Thử nghiệm 2; 3 lần cho Thử nghiệm 3b), các phép đo vẫn chịu ảnh hưởng nhất định từ bộ lập lịch nền và cơ chế thay đổi xung nhịp DVFS/Turbo Boost (như biến thiên nhẹ $1.14\times$ của \texttt{FAA\_Relaxed} ở $T=2$ trong Thử nghiệm 2 hoặc thanh sai số $\pm 1$ độ lệch chuẩn ở \Cref{fig:backoff}); riêng \texttt{CAS\_Backoff\_Sleep} chỉ đo ở quy mô 1,000 phép/luồng do độ trễ bộ định thời hệ điều hành.
+\end{enumerate}
+
+% ===================================================
+\section{Kết luận}
+% ===================================================
+Báo cáo đã hiện thực và đánh giá 12 phiên bản bộ đếm đồng thời bằng C++17 trên hệ thống 4 nhân vật lý (8 luồng logic). Trong điều kiện thử nghiệm, bộ kiểm thử cho thấy phiên bản không đồng bộ mất 37.5\% số cập nhật ở bài kiểm tra T2 (500,000 / 800,000) và không đạt toàn bộ các bài kiểm tra đa luồng (T2--T5), trong khi 11 phiên bản có đồng bộ hóa đều đạt kết quả đúng ở các bài kiểm tra áp dụng được.
+
+Từ các số liệu đo hiệu năng trong phạm vi cấu hình đã thử, có thể rút ra bốn nhận xét chính:
+\begin{itemize}
+    \item Hardware Fetch-And-Add (\texttt{FAA\_SeqCst}, \texttt{FAA\_Relaxed}) đạt thông lượng cao nhất trong nhóm bộ đếm tuyến tính hóa đơn biến.
+    \item Bổ sung \textit{exponential backoff} bằng \texttt{cpu\_relax()} với cặp tham số \texttt{(32, 8192)} giúp \texttt{CAS\_Weak} tăng tốc $6.45\times$ ở 8 luồng trước khi hiệu năng giảm trở lại ở các ngưỡng lớn hơn.
+    \item \texttt{std::mutex} giữ thời gian thực thi thấp hơn các biến thể spinlock khi số luồng vượt quá số luồng phần cứng ($T=16$).
+    \item Mô hình phân mảnh \texttt{Sharded\_Padded} đạt khả năng mở rộng tốt nhất cho tải ghi cường độ cao khi không cần đọc thường xuyên hay cấp thứ tự toàn cục.
+\end{itemize}
+
+% ===================================================
+\phantomsection
+\addcontentsline{toc}{section}{Tài liệu tham khảo}
+\renewcommand{\refname}{Tài liệu tham khảo}
+\begin{thebibliography}{9}
+    \bibitem{cpp17} ISO/IEC 14882:2017, \textit{Programming Languages -- C++ (C++17 Standard)}, và tài liệu \textit{cppreference.com}: \texttt{std::atomic}, \texttt{std::memory\_order}, \texttt{std::mutex}, \texttt{std::this\_thread::sleep\_for}, \url{https://en.cppreference.com/w/cpp/atomic/atomic}.
+    \bibitem{intelsdm} Intel Corporation, \textit{Intel\textsuperscript{\textregistered} 64 and IA-32 Architectures Software Developer's Manual, Volume 3A: System Programming Guide, Part 1} (chương \textit{Multiple-Processor Management} và tiền tố \texttt{LOCK} / lệnh \texttt{PAUSE}), \url{https://www.intel.com/content/www/us/en/developer/articles/technical/intel-sdm.html}.
+    \bibitem{herlihy} Maurice Herlihy và Nir Shavit, \textit{The Art of Multiprocessor Programming}, Revised First Edition, Morgan Kaufmann, 2012, ISBN 978-0-12-397337-5 (các chương về \textit{Linearizability}, \textit{Spin Locks and Contention}, và \textit{Counting}).
+\end{thebibliography}
+
+\end{document}
